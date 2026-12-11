@@ -6,6 +6,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import org.acme.dto.ConfigResponse;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
+import org.yaml.snakeyaml.Yaml;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -91,14 +92,26 @@ public class GitConfigService {
                 snap.root().resolve("application.properties"),
                 snap.root().resolve("application-" + profile + ".properties"),
                 snap.root().resolve(application).resolve(application + ".properties"),
-                snap.root().resolve(application).resolve(application + "-" + profile + ".properties")
+                snap.root().resolve(application).resolve(application + "-" + profile + ".properties"),
+
+                snap.root().resolve("application.yml"),
+                snap.root().resolve("application-" + profile + ".yml"),
+                snap.root().resolve(application).resolve(application + ".yml"),
+                snap.root().resolve(application).resolve(application + "-" + profile + ".yml"),
+
+                snap.root().resolve("application.yaml"),
+                snap.root().resolve("application-" + profile + ".yaml"),
+                snap.root().resolve(application).resolve(application + ".yaml"),
+                snap.root().resolve(application).resolve(application + "-" + profile + ".yaml")
         );
 
         for (Path file : candidates) {
             if (Files.isRegularFile(file)) {
-                loadProperties(file, merged);
+                loadConfigFile(file, merged);
             }
         }
+
+        resolvePlaceholders(merged);
 
         return new ConfigResponse(application, profile, snap.commit(), merged);
     }
@@ -112,6 +125,15 @@ public class GitConfigService {
                 Files.createDirectories(localDir.getParent());
             }
             runGit("clone", "--branch", branch, "--single-branch", "--depth=1", repoUrl, localDir.toString());
+        }
+    }
+
+    private void loadConfigFile(Path file, Map<String, String> target) {
+        String name = file.getFileName().toString();
+        if (name.endsWith(".yml") || name.endsWith(".yaml")) {
+            loadYaml(file, target);
+        } else {
+            loadProperties(file, target);
         }
     }
 
@@ -130,6 +152,102 @@ public class GitConfigService {
         }
     }
 
+    private void loadYaml(Path file, Map<String, String> target) {
+        Yaml yaml = new Yaml();
+        try (InputStream in = Files.newInputStream(file)) {
+            Object loaded = yaml.load(in);
+            if (loaded instanceof Map) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> tree = (Map<String, Object>) loaded;
+                flattenYaml(tree, "", target);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to read YAML file: " + file, e);
+        }
+    }
+
+    private void flattenYaml(Map<String, Object> map, String prefix, Map<String, String> target) {
+        for (Map.Entry<String, Object> entry : map.entrySet()) {
+            if (entry.getKey() == null) continue;
+            String key = prefix.isEmpty() ? entry.getKey() : prefix + "." + entry.getKey();
+            Object value = entry.getValue();
+            if (value instanceof Map) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> nested = (Map<String, Object>) value;
+                flattenYaml(nested, key, target);
+            } else if (value instanceof List<?> list) {
+                for (int i = 0; i < list.size(); i++) {
+                    Object item = list.get(i);
+                    if (item instanceof Map) {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> itemMap = (Map<String, Object>) item;
+                        flattenYaml(itemMap, key + "[" + i + "]", target);
+                    } else if (item != null) {
+                        target.put(key + "[" + i + "]", item.toString());
+                    }
+                }
+            } else if (value != null) {
+                target.put(key, value.toString());
+            }
+        }
+    }
+
+    private void resolvePlaceholders(Map<String, String> properties) {
+        for (Map.Entry<String, String> entry : properties.entrySet()) {
+            String value = entry.getValue();
+            if (value != null && value.contains("${")) {
+                entry.setValue(resolveValue(value, properties));
+            }
+        }
+    }
+
+    private String resolveValue(String value, Map<String, String> properties) {
+        StringBuilder result = new StringBuilder();
+        int i = 0;
+        while (i < value.length()) {
+            int start = value.indexOf("${", i);
+            if (start == -1) {
+                result.append(value, i, value.length());
+                break;
+            }
+            int end = value.indexOf("}", start);
+            if (end == -1) {
+                result.append(value, i, value.length());
+                break;
+            }
+
+            result.append(value, i, start);
+
+            String placeholder = value.substring(start + 2, end);
+            String resolved = resolveSinglePlaceholder(placeholder, properties);
+            if (resolved == null) {
+                result.append("${").append(placeholder).append("}");
+            } else {
+                result.append(resolved);
+            }
+
+            i = end + 1;
+        }
+        return result.toString();
+    }
+
+    private String resolveSinglePlaceholder(String placeholder, Map<String, String> properties) {
+        String defaultValue = null;
+        String key = placeholder;
+
+        int colonIndex = placeholder.indexOf(':');
+        if (colonIndex != -1) {
+            key = placeholder.substring(0, colonIndex);
+            defaultValue = placeholder.substring(colonIndex + 1);
+        }
+
+        String replacement = properties.get(key);
+        if (replacement != null && replacement.contains("${")) {
+            replacement = resolveValue(replacement, properties);
+        }
+
+        return replacement != null ? replacement : defaultValue;
+    }
     /**
      * Запускает системную утилиту git через ProcessBuilder.
      * Для Native Image такой подход часто проще JGit: не тянет лишнюю рефлексию и опирается на бинарник git в окружении.
