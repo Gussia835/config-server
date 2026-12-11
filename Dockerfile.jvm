@@ -1,0 +1,31 @@
+FROM eclipse-temurin:25-jdk-alpine AS builder
+
+WORKDIR /app
+
+COPY gradlew ./
+COPY gradle ./gradle
+COPY build.gradle settings.gradle ./
+
+RUN chmod +x gradlew && ./gradlew dependencies --no-daemon
+
+COPY src ./src
+RUN ./gradlew build -x test --no-daemon
+
+FROM eclipse-temurin:25-jre-alpine
+
+WORKDIR /app
+
+RUN mkdir -p /configurations && \
+    apk add --no-cache git && \
+    adduser -D -u 1001 quarkus && \
+    chown -R 1001:0 /app /configurations
+
+COPY --from=builder --chown=1001:0 /app/build/quarkus-app/lib/ /app/lib/
+COPY --from=builder --chown=1001:0 /app/build/quarkus-app/quarkus-run.jar /app/quarkus-run.jar
+COPY --from=builder --chown=1001:0 /app/build/quarkus-app/app/ /app/app/
+COPY --from=builder --chown=1001:0 /app/build/quarkus-app/quarkus/ /app/quarkus/
+
+EXPOSE 8888
+USER 1001
+
+ENTRYPOINT ["java", "-Dquarkus.http.host=0.0.0.0", "-Dquarkus.http.port=8888", "-jar", "quarkus-run.jar"]

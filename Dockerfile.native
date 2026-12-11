@@ -1,0 +1,31 @@
+FROM quay.io/quarkus/ubi10-quarkus-mandrel-builder-image:jdk-25 AS builder
+
+USER root
+WORKDIR /app
+
+COPY gradlew ./
+COPY gradle ./gradle
+COPY build.gradle settings.gradle ./
+COPY src ./src
+
+RUN chmod +x gradlew  \
+    && ./gradlew build  \
+    -Dquarkus.native.enabled=true  \
+    -Dquarkus.package.jar.enabled=false  \
+    -x test --no-daemon
+
+FROM registry.access.redhat.com/ubi10/ubi-minimal:latest
+
+WORKDIR /app
+
+RUN microdnf install -y git && \
+    microdnf clean all && \
+    mkdir -p /configurations && \
+    chown -R 1001:0 /app /configurations
+
+COPY --from=builder --chown=1001:0 /app/build/*-runner /app/application
+
+EXPOSE 8888
+USER 1001
+
+ENTRYPOINT ["./application", "-Dquarkus.http.host=0.0.0.0", "-Dquarkus.http.port=8888"]

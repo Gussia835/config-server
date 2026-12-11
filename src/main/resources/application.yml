@@ -1,9 +1,9 @@
 config-server:
   git:
-    repo-url: https://github.com/confa-hub/configuration-server.git
+    repo-url: https://github.com/Gussia835/hub_configurations.git
 #   repo-url: file:///I:/Собесы/test-config-repo
     branch: main
-    local-dir: I:/Собесы/config-repo-clone
+    local-dir: /configurations
     sync-interval: 30s
   secrets:
     # Режимы:
