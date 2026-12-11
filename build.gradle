@@ -17,6 +17,8 @@ dependencies {
     implementation 'com.fasterxml.jackson.core:jackson-databind'
     implementation 'org.jasypt:jasypt:1.9.3'
     implementation("io.quarkus:quarkus-scheduler")
+    implementation 'com.ibm.icu:icu4j:76.1'
+
     testImplementation 'io.quarkus:quarkus-junit'
     testImplementation("io.quarkus:quarkus-junit5")
     testImplementation("io.rest-assured:rest-assured")

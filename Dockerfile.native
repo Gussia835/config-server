@@ -5,11 +5,17 @@ WORKDIR /app
 
 COPY gradlew ./
 COPY gradle ./gradle
-COPY build.gradle settings.gradle ./
+COPY build.gradle settings.gradle gradle.properties ./
 COPY src ./src
 
-RUN chmod +x gradlew  \
-    && ./gradlew build  \
+RUN sed -i 's/\r$//' ./gradlew && \
+    chmod +x ./gradlew && \
+    chown -R 1001:0 /app
+
+USER 1001
+ENV GRADLE_USER_HOME=/app/.gradle
+
+RUN ./gradlew build  \
     -Dquarkus.native.enabled=true  \
     -Dquarkus.package.jar.enabled=false  \
     -x test --no-daemon
