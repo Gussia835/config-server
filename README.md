@@ -1,5 +1,40 @@
 # config-server
 
+Сервер централизованной конфигурации: клонирует Git-репозиторий с конфигами сервисов,
+периодически синхронизирует его и отдаёт плоские свойства через REST.
+Умеет разворачивать секреты из Vault KV v2, Vault Transit и Jasypt.
+
+## API
+
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/api/v1/config/{application}/{profile}` | конфиг сервиса для профиля (`docker`, `dev`, ...) |
+| GET | `/api/v1/config/{application}` | конфиг без профиля |
+| POST | `/api/v1/config/refresh` | принудительная синхронизация с Git |
+| POST | `/api/v1/config/encrypt` | Jasypt: `plain` → `ENC(...)` |
+| POST | `/api/v1/config/encrypt/vault` | Vault Transit: `plain` → `vault-transit:vault:v1:...` |
+| GET | `/q/health/ready` | readiness: репозиторий синхронизирован |
+
+## Настройки (переменные окружения)
+
+| Переменная | По умолчанию |
+|---|---|
+| `CONFIG_SERVER_GIT_REPO_URL` | `https://github.com/Gussia835/hub_configurations.git` |
+| `CONFIG_SERVER_GIT_BRANCH` | `main` |
+| `CONFIG_SERVER_GIT_LOCAL_DIR` | `/tmp/config-repo` |
+| `CONFIG_SERVER_GIT_SYNC_INTERVAL` | `30s` |
+| `CONFIG_SERVER_SECRETS_MODE` | `all` (`all`/`vault`/`jasypt`/`none`) |
+| `CONFIG_SERVER_SECRETS_STRICT` | `false` |
+| `CONFIG_SERVER_SECRETS_VAULT_ADDRESS` | `http://127.0.0.1:8200` |
+| `VAULT_TOKEN` | — |
+| `CONFIG_SERVER_SECRETS_VAULT_TRANSIT_KEY` | `itone-config` |
+| `JASYPT_ENCRYPTOR_PASSWORD` | — |
+
+## Docker
+
+`Dockerfile` собирает JVM-вариант (`build/quarkus-app`) на Java 25, ставит `git` и `curl`
+и слушает порт `8080`. Пример запуска — в корневом `docker-compose-config.yml`.
+
 This project uses Quarkus, the Supersonic Subatomic Java Framework.
 
 If you want to learn more about Quarkus, please visit its website: <https://quarkus.io/>.

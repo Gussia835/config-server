@@ -16,9 +16,12 @@ dependencies {
     implementation("io.quarkus:quarkus-rest-jackson")
     implementation 'com.fasterxml.jackson.core:jackson-databind'
     implementation 'org.jasypt:jasypt:1.9.3'
+    // Jasypt.normalization.Normalizer ссылается на ICU4J; нужен для native-image.
+    implementation 'com.ibm.icu:icu4j:75.1'
     implementation("io.quarkus:quarkus-scheduler")
-    implementation 'com.ibm.icu:icu4j:76.1'
+    implementation 'io.quarkus:quarkus-smallrye-health'
     implementation 'org.yaml:snakeyaml'
+    implementation 'io.quarkus:quarkus-micrometer-registry-prometheus'
 
     testImplementation 'io.quarkus:quarkus-junit'
     testImplementation("io.quarkus:quarkus-junit5")

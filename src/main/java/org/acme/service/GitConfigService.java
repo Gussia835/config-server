@@ -4,10 +4,16 @@ import io.quarkus.runtime.StartupEvent;
 import io.quarkus.scheduler.Scheduled;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
+import jakarta.inject.Inject;
+import org.acme.config.SecretResolutionService;
 import org.acme.dto.ConfigResponse;
+import org.acme.dto.ConfigSnapshot;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
+import org.yaml.snakeyaml.LoaderOptions;
 import org.yaml.snakeyaml.Yaml;
+import org.yaml.snakeyaml.constructor.SafeConstructor;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -28,6 +34,8 @@ import java.util.concurrent.atomic.AtomicReference;
  * 1. Держим локальный клон репозитория на диске и периодически обновляем его через git fetch + git reset --hard.
  * 2. Храним в памяти неизменяемый (по сути) снимок состояния ConfigSnapshot через AtomicReference:
  *    читающие потоки REST API не блокируются во время синхронизации и всегда видят согласованную пару (commit, root).
+ * 3. После мёржа файлов конфигурации секреты (vault:..., vault-transit:..., ENC(...)) разворачиваются
+ *    SecretResolutionService.
  */
 @ApplicationScoped
 public class GitConfigService {
@@ -35,26 +43,36 @@ public class GitConfigService {
     private final Path localDir;
     private final String repoUrl;
     private final String branch;
+    private final SecretResolutionService secretResolutionService;
 
     // Атомарная ссылка на актуальный снимок репозитория: безопасное чтение без блокировок на каждом GET-запросе.
     private final AtomicReference<ConfigSnapshot> snapshotRef =
             new AtomicReference<>(ConfigSnapshot.empty());
 
+    @Inject
     public GitConfigService(
             @ConfigProperty(name = "config-server.git.local-dir") String localDir,
             @ConfigProperty(name = "config-server.git.repo-url") String repoUrl,
-            @ConfigProperty(name = "config-server.git.branch", defaultValue = "main") String branch) {
+            @ConfigProperty(name = "config-server.git.branch", defaultValue = "main") String branch,
+            SecretResolutionService secretResolutionService) {
         this.localDir = Path.of(localDir);
         this.repoUrl = repoUrl;
         this.branch = branch;
+        this.secretResolutionService = secretResolutionService;
     }
 
     /**
      * Вызывается один раз при старте приложения.
      * Первичная синхронизация при старте гарантирует, что к моменту приёма трафика конфиги уже загружены.
+     * Если Git-репозиторий временно недоступен, приложение не падает: планировщик повторит синхронизацию,
+     * а readiness-проверка останется в статусе DOWN до первого успешного обновления.
      */
     void onStart(@Observes StartupEvent event) {
-        sync();
+        try {
+            sync();
+        } catch (RuntimeException e) {
+            System.err.println("config-server: initial git sync failed, will retry in background: " + e);
+        }
     }
 
     /**
@@ -74,6 +92,8 @@ public class GitConfigService {
 
             // Публикуем новый снимок атомарно после успешного обновления репозитория.
             snapshotRef.set(new ConfigSnapshot(commitHash, localDir));
+            // Сбрасываем кэш секретов, чтобы изменения в Vault подхватывались вместе с новым коммитом.
+            secretResolutionService.clearCaches();
         } catch (Exception e) {
             throw new IllegalStateException("Git config sync failed", e);
         }
@@ -82,38 +102,75 @@ public class GitConfigService {
     /**
      * Собирает итоговый словарь свойств для сервиса (application) и профиля (profile).
      * Порядок файлов задаёт приоритет: последующие файлы перезаписывают ключи из предыдущих.
+     * Поддерживаются .properties, .yaml и .yml; для одинакового логического имени .properties приоритетнее.
      */
     public ConfigResponse resolve(String application, String profile) {
         ConfigSnapshot snap = snapshotRef.get();
         // LinkedHashMap сохраняет порядок ключей и удобно читается при сериализации в JSON.
         Map<String, String> merged = new LinkedHashMap<>();
 
-        List<Path> candidates = List.of(
-                snap.root().resolve("application.properties"),
-                snap.root().resolve("application-" + profile + ".properties"),
-                snap.root().resolve(application).resolve(application + ".properties"),
-                snap.root().resolve(application).resolve(application + "-" + profile + ".properties"),
-
-                snap.root().resolve("application.yml"),
-                snap.root().resolve("application-" + profile + ".yml"),
-                snap.root().resolve(application).resolve(application + ".yml"),
-                snap.root().resolve(application).resolve(application + "-" + profile + ".yml"),
-
-                snap.root().resolve("application.yaml"),
-                snap.root().resolve("application-" + profile + ".yaml"),
-                snap.root().resolve(application).resolve(application + ".yaml"),
-                snap.root().resolve(application).resolve(application + "-" + profile + ".yaml")
-        );
-
-        for (Path file : candidates) {
-            if (Files.isRegularFile(file)) {
-                loadConfigFile(file, merged);
+        for (Path file : candidates(snap.root(), application, profile)) {
+            if (!Files.isRegularFile(file)) {
+                continue;
+            }
+            if (isYaml(file)) {
+                loadYaml(file, merged);
+            } else {
+                loadProperties(file, merged);
             }
         }
 
-        resolvePlaceholders(merged);
+        // Секреты разворачиваются после мёржа: побеждает значение из файла с более высоким приоритетом.
+        secretResolutionService.resolveAll(merged);
 
         return new ConfigResponse(application, profile, snap.commit(), merged);
+    }
+
+    /**
+     * Текущая версия конфига (короткий hash коммита) или "none", если репозиторий ещё не синхронизирован.
+     */
+    public String currentVersion() {
+        return snapshotRef.get().commit();
+    }
+
+    /**
+     * Список файлов в порядке возрастания приоритета.
+     * Для одного логического имени сначала читается YAML, затем properties — properties перекрывает YAML.
+     */
+    private List<Path> candidates(Path root, String application, String profile) {
+        List<String> logicalNames = new ArrayList<>();
+        logicalNames.add("application");
+        if (hasProfile(profile)) {
+            logicalNames.add("application-" + profile);
+        }
+        if (application != null && !application.isBlank()) {
+            logicalNames.add(application + "/application");
+            // Обратная совместимость: {app}/{app}.yaml используется исторически.
+            logicalNames.add(application + "/" + application);
+            // Профильные файлы — в конце, чтобы перекрывать базовые и legacy-файлы.
+            if (hasProfile(profile)) {
+                logicalNames.add(application + "/application-" + profile);
+                logicalNames.add(application + "/" + application + "-" + profile);
+            }
+        }
+
+        List<Path> result = new ArrayList<>();
+        for (String name : logicalNames) {
+            // Порядок расширений важен: .properties грузится последним и перекрывает YAML.
+            for (String extension : List.of(".yaml", ".yml", ".properties")) {
+                result.add(root.resolve(name + extension));
+            }
+        }
+        return result;
+    }
+
+    private boolean hasProfile(String profile) {
+        return profile != null && !profile.isBlank() && !"null".equalsIgnoreCase(profile);
+    }
+
+    private boolean isYaml(Path file) {
+        String name = file.getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+        return name.endsWith(".yaml") || name.endsWith(".yml");
     }
 
     /**
@@ -128,22 +185,14 @@ public class GitConfigService {
         }
     }
 
-    private void loadConfigFile(Path file, Map<String, String> target) {
-        String name = file.getFileName().toString();
-        if (name.endsWith(".yml") || name.endsWith(".yaml")) {
-            loadYaml(file, target);
-        } else {
-            loadProperties(file, target);
-        }
-    }
-
     /**
      * Загружает один .properties файл и накладывает его пары ключ-значение поверх целевой карты.
+     * Читаем через Reader в UTF-8, чтобы не зависеть от ISO-8859-1 семантики Properties.load(InputStream).
      */
     private void loadProperties(Path file, Map<String, String> target) {
         Properties props = new Properties();
-        try (InputStream in = Files.newInputStream(file)) {
-            props.load(in);
+        try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            props.load(reader);
             for (String name : props.stringPropertyNames()) {
                 target.put(name, props.getProperty(name));
             }
@@ -152,102 +201,43 @@ public class GitConfigService {
         }
     }
 
+    /**
+     * Загружает YAML-файл и разворачивает вложенную структуру в плоские ключи через точку.
+     * Списки разворачиваются в Spring-нотацию key[0], key[1].
+     */
     private void loadYaml(Path file, Map<String, String> target) {
-        Yaml yaml = new Yaml();
+        Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
         try (InputStream in = Files.newInputStream(file)) {
-            Object loaded = yaml.load(in);
-            if (loaded instanceof Map) {
-                @SuppressWarnings("unchecked")
-                Map<String, Object> tree = (Map<String, Object>) loaded;
-                flattenYaml(tree, "", target);
-            }
+            Object root = yaml.load(in);
+            flatten("", root, target);
         } catch (IOException e) {
-            throw new IllegalStateException("Failed to read YAML file: " + file, e);
+            throw new IllegalStateException("Failed to read yaml file: " + file, e);
         }
     }
 
-    private void flattenYaml(Map<String, Object> map, String prefix, Map<String, String> target) {
-        for (Map.Entry<String, Object> entry : map.entrySet()) {
-            if (entry.getKey() == null) continue;
-            String key = prefix.isEmpty() ? entry.getKey() : prefix + "." + entry.getKey();
-            Object value = entry.getValue();
-            if (value instanceof Map) {
-                @SuppressWarnings("unchecked")
-                Map<String, Object> nested = (Map<String, Object>) value;
-                flattenYaml(nested, key, target);
-            } else if (value instanceof List<?> list) {
-                for (int i = 0; i < list.size(); i++) {
-                    Object item = list.get(i);
-                    if (item instanceof Map) {
-                        @SuppressWarnings("unchecked")
-                        Map<String, Object> itemMap = (Map<String, Object>) item;
-                        flattenYaml(itemMap, key + "[" + i + "]", target);
-                    } else if (item != null) {
-                        target.put(key + "[" + i + "]", item.toString());
-                    }
-                }
-            } else if (value != null) {
-                target.put(key, value.toString());
-            }
+    @SuppressWarnings("unchecked")
+    private void flatten(String prefix, Object value, Map<String, String> target) {
+        if (value == null) {
+            return;
         }
+        if (value instanceof Map<?, ?> map) {
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                String key = prefix.isEmpty()
+                        ? String.valueOf(entry.getKey())
+                        : prefix + "." + entry.getKey();
+                flatten(key, entry.getValue(), target);
+            }
+            return;
+        }
+        if (value instanceof List<?> list) {
+            for (int i = 0; i < list.size(); i++) {
+                flatten(prefix + "[" + i + "]", list.get(i), target);
+            }
+            return;
+        }
+        target.put(prefix, String.valueOf(value));
     }
 
-    private void resolvePlaceholders(Map<String, String> properties) {
-        for (Map.Entry<String, String> entry : properties.entrySet()) {
-            String value = entry.getValue();
-            if (value != null && value.contains("${")) {
-                entry.setValue(resolveValue(value, properties));
-            }
-        }
-    }
-
-    private String resolveValue(String value, Map<String, String> properties) {
-        StringBuilder result = new StringBuilder();
-        int i = 0;
-        while (i < value.length()) {
-            int start = value.indexOf("${", i);
-            if (start == -1) {
-                result.append(value, i, value.length());
-                break;
-            }
-            int end = value.indexOf("}", start);
-            if (end == -1) {
-                result.append(value, i, value.length());
-                break;
-            }
-
-            result.append(value, i, start);
-
-            String placeholder = value.substring(start + 2, end);
-            String resolved = resolveSinglePlaceholder(placeholder, properties);
-            if (resolved == null) {
-                result.append("${").append(placeholder).append("}");
-            } else {
-                result.append(resolved);
-            }
-
-            i = end + 1;
-        }
-        return result.toString();
-    }
-
-    private String resolveSinglePlaceholder(String placeholder, Map<String, String> properties) {
-        String defaultValue = null;
-        String key = placeholder;
-
-        int colonIndex = placeholder.indexOf(':');
-        if (colonIndex != -1) {
-            key = placeholder.substring(0, colonIndex);
-            defaultValue = placeholder.substring(colonIndex + 1);
-        }
-
-        String replacement = properties.get(key);
-        if (replacement != null && replacement.contains("${")) {
-            replacement = resolveValue(replacement, properties);
-        }
-
-        return replacement != null ? replacement : defaultValue;
-    }
     /**
      * Запускает системную утилиту git через ProcessBuilder.
      * Для Native Image такой подход часто проще JGit: не тянет лишнюю рефлексию и опирается на бинарник git в окружении.
@@ -273,16 +263,4 @@ public class GitConfigService {
         }
         return output;
     }
-
-    /**
-     * Неизменяемый снимок состояния локального репозитория на момент конкретного коммита.
-     */
-    public record ConfigSnapshot(String commit, Path root) {
-        static ConfigSnapshot empty() {
-            // System.getProperty("java.io.tmpdir") работает одинаково на Windows и в Linux-контейнерах.
-            return new ConfigSnapshot("none", Path.of(System.getProperty("java.io.tmpdir"), "empty-config"));
-        }
-    }
-
-
 }

@@ -25,7 +25,7 @@ COPY --from=builder --chown=1001:0 /app/build/quarkus-app/quarkus-run.jar /app/q
 COPY --from=builder --chown=1001:0 /app/build/quarkus-app/app/ /app/app/
 COPY --from=builder --chown=1001:0 /app/build/quarkus-app/quarkus/ /app/quarkus/
 
-EXPOSE 8888
+EXPOSE 8080
 USER 1001
 
-ENTRYPOINT ["java", "-Dquarkus.http.host=0.0.0.0", "-Dquarkus.http.port=8888", "-jar", "quarkus-run.jar"]
+ENTRYPOINT ["java", "-Dquarkus.http.host=0.0.0.0", "-Dquarkus.http.port=8080", "-jar", "quarkus-run.jar"]
