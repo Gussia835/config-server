@@ -26,7 +26,7 @@ config-server:
     #   jasypt - только ENC(...), остальное отдаётся как есть
     #   none   - не расшифровывать ничего (отдавать сырые значения из Git)
     mode: ${CONFIG_SERVER_SECRETS_MODE:all}
-    # true - ошибка расшифровки валит выдачу конфига; false - значение отдаётся как есть.
+    # true - ошибка расшифровки валит выдачу конфига; false - значение отдаётся как есть
     strict: ${CONFIG_SERVER_SECRETS_STRICT:false}
     vault:
       address: ${CONFIG_SERVER_SECRETS_VAULT_ADDRESS:http://127.0.0.1:8200}
