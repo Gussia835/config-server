@@ -22,6 +22,8 @@ dependencies {
     implementation 'io.quarkus:quarkus-smallrye-health'
     implementation 'org.yaml:snakeyaml'
     implementation 'io.quarkus:quarkus-micrometer-registry-prometheus'
+    // Трейсинг OpenTelemetry (OTLP -> Grafana Tempo)
+    implementation 'io.quarkus:quarkus-opentelemetry'
 
     testImplementation 'io.quarkus:quarkus-junit'
     testImplementation("io.quarkus:quarkus-junit5")
